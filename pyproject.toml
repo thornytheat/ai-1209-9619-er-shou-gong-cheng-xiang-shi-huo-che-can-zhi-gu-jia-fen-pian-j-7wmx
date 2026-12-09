@@ -1,0 +1,13 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "boxvan-salvage-eval"
+version = "0.1.0"
+description = "Order-invariant regional auction shard aggregation and residual value ranking engine for used commercial box-van trucks."
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+boxvan-eval = "boxvan_salvage_eval.cli:main"
