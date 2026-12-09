@@ -7,6 +7,12 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
 from boxvan_salvage_eval.auction_wal_db.contracts import DepreciationRule, LedgerEntry
 from boxvan_salvage_eval.auction_wal_db.service import AuctionWalLedger
+from boxvan_salvage_eval.batch_session import (
+    AdmissionPolicy,
+    BatchSessionEngine,
+    run_split_vs_whole_benchmark,
+)
+from boxvan_salvage_eval.depreciation_accum.contracts import StepUpdateResult
 from boxvan_salvage_eval.depreciation_accum.service import DepreciationAccumulator
 from boxvan_salvage_eval.fleet_lot_ingest.contracts import AuctionLotRecord
 from boxvan_salvage_eval.fleet_lot_ingest.service import FleetLotIngestor
@@ -76,6 +82,90 @@ class SalvageEvaluationCoordinator:
             max_monthly_km=float(ingest_cfg["max_monthly_km"]),
         )
         self._bench_runner = LotParityBenchRunner()
+        self._sessions = BatchSessionEngine(
+            self._ledger,
+            ingestor=self._ingestor,
+            scaler=self._scaler,
+            folder=self._folder,
+            skew_gate=self._skew_gate,
+            min_monthly_km=float(ingest_cfg["min_monthly_km"]),
+            max_monthly_km=float(ingest_cfg["max_monthly_km"]),
+            variance_epsilon=float(ingest_cfg["variance_epsilon"]),
+        )
+
+    @property
+    def sessions(self) -> BatchSessionEngine:
+        """Durable split-batch session engine (resume / admission / 齐批 parity)."""
+        return self._sessions
+
+    # --- Typed split-batch session facade (thin delegates to ``self.sessions``) ---
+
+    def create_batch_session(
+        self,
+        session_id: str,
+        valuation_cutoff_ts: int,
+        *,
+        expected_regions: Sequence[str] = (),
+        policy: Optional[AdmissionPolicy] = None,
+        pin_scope: str = "session",
+        rule_version: Optional[str] = None,
+    ):
+        """Create or reopen a durable split-batch valuation session."""
+        return self._sessions.create_session(
+            session_id,
+            valuation_cutoff_ts,
+            expected_regions=expected_regions,
+            policy=policy,
+            pin_scope=pin_scope,
+            rule_version=rule_version,
+        )
+
+    def submit_session_batch(
+        self,
+        session_id: str,
+        lots: Sequence[AuctionLotRecord],
+        *,
+        batch_id: str,
+        idempotency_key: Optional[str] = None,
+        shard_tag: Optional[str] = None,
+        rule_version: Optional[str] = None,
+    ):
+        """Submit one arrival batch with per-lot admission adjudication and pinning."""
+        return self._sessions.submit_batch(
+            session_id,
+            lots,
+            batch_id=batch_id,
+            idempotency_key=idempotency_key,
+            shard_tag=shard_tag,
+            rule_version=rule_version,
+        )
+
+    def resume_session(self, session_id: str):
+        """Recover a session's durable state after a process restart."""
+        return self._sessions.resume_session(session_id)
+
+    def finalize_session(
+        self,
+        session_id: str,
+        *,
+        rule_version: Optional[str] = None,
+        force: bool = False,
+    ):
+        """Run 齐批 authoritative finalization; safe to retry (replays)."""
+        return self._sessions.finalize_session(
+            session_id, rule_version=rule_version, force=force
+        )
+
+    def run_split_batch_benchmark(
+        self,
+        items: int = 10_000,
+        split_batches: int = 32,
+        seed: int = 9619,
+    ):
+        """Run the split-vs-whole time/memory ratio and parity probe."""
+        return run_split_vs_whole_benchmark(
+            items=items, split_batches=split_batches, seed=seed
+        )
 
     def close(self) -> None:
         """Release SQLite WAL resources."""
@@ -169,22 +259,23 @@ class SalvageEvaluationCoordinator:
             lock_rev=lock_rev,
         )
 
-        self._accum.accumulate_fold(fold_res)
-        step_res = self._accum.flush_step()
+        entries: List[LedgerEntry] = [
+            LedgerEntry(
+                lot_id=r.lot_id,
+                region_code=r.region_code,
+                score_fp=r.score_fp,
+                weight_fp=r.weight_fp,
+                payload_hash=fold_res.digest_sha256[:16],
+            )
+            for r in fold_res.ranked_lots
+            if r.mask == 1
+        ]
 
         write_receipt = None
+        step_res: Optional[StepUpdateResult] = None
         if persist_ledger:
-            entries: List[LedgerEntry] = [
-                LedgerEntry(
-                    lot_id=r.lot_id,
-                    region_code=r.region_code,
-                    score_fp=r.score_fp,
-                    weight_fp=r.weight_fp,
-                    payload_hash=fold_res.digest_sha256[:16],
-                )
-                for r in fold_res.ranked_lots
-                if r.mask == 1
-            ]
+            # Commit the ledger first so a retry can detect the idempotent replay and
+            # skip the depreciation step entirely (progress takes effect exactly once).
             write_res = self._ledger.record_lot_evaluations(
                 idempotency_key=idempotency_key,
                 shard_id=shard_tag,
@@ -192,16 +283,48 @@ class SalvageEvaluationCoordinator:
                 expected_lock_rev=lock_rev,
                 entries=entries,
             )
-            self._ledger.save_checkpoint(
-                checkpoint_id="primary-accum",
-                rule_version=active_rule.version_id,
-                expected_lock_rev=write_res.lock_rev,
-                step_count=step_res.step_index,
-                total_weight_fp=sum(e.weight_fp for e in entries),
-                grad_vector=step_res.updated_params,
-            )
             write_receipt = asdict(write_res)
 
+            if write_res.idempotent_replay:
+                checkpoint = self._ledger.get_active_checkpoint("primary-accum")
+                if checkpoint is not None:
+                    pre_step_index = max(0, int(checkpoint.step_count) - 1)
+                    step_res = StepUpdateResult(
+                        rule_version=checkpoint.rule_version,
+                        lock_rev=checkpoint.lock_rev,
+                        step_index=int(checkpoint.step_count),
+                        applied_lot_count=0,
+                        raw_norm=0.0,
+                        clipped_norm=0.0,
+                        effective_lr=active_rule.lr_step
+                        / (1.0 + active_rule.lr_decay * pre_step_index),
+                        clipped=False,
+                        raw_grad=(0.0, 0.0, 0.0),
+                        applied_grad=(0.0, 0.0, 0.0),
+                        updated_params=tuple(checkpoint.grad_vector),
+                    )
+                else:
+                    # Checkpoint was isolated by a rule rollback/publish: produce an
+                    # in-memory step for the response but never overwrite durable state
+                    # on a replayed ledger key.
+                    self._accum.accumulate_fold(fold_res)
+                    step_res = self._accum.flush_step()
+            else:
+                self._accum.accumulate_fold(fold_res)
+                step_res = self._accum.flush_step()
+                self._ledger.save_checkpoint(
+                    checkpoint_id="primary-accum",
+                    rule_version=active_rule.version_id,
+                    expected_lock_rev=write_res.lock_rev,
+                    step_count=step_res.step_index,
+                    total_weight_fp=sum(e.weight_fp for e in entries),
+                    grad_vector=step_res.updated_params,
+                )
+        else:
+            self._accum.accumulate_fold(fold_res)
+            step_res = self._accum.flush_step()
+
+        assert step_res is not None
         return {
             "rule_version": active_rule.version_id,
             "lock_rev": lock_rev,
@@ -252,3 +375,80 @@ class SalvageEvaluationCoordinator:
             shuffle_trials=trials,
         )
         return asdict(report)
+
+    # ------------------------------------------------------------------
+    # Durable split-batch session API (resume / admission / 齐批 parity)
+    # ------------------------------------------------------------------
+
+    def create_session_payload(self, payload: Mapping[str, Any]) -> Dict[str, Any]:
+        """Create or reopen a split-batch valuation session from a JSON payload."""
+        session_id = str(payload.get("session_id", ""))
+        cutoff = int(payload.get("valuation_cutoff_ts", 2_000_000_000))
+        expected_regions = tuple(payload.get("expected_regions", []) or [])
+        policy_raw = payload.get("policy")
+        policy = AdmissionPolicy(**policy_raw) if isinstance(policy_raw, Mapping) else None
+        view = self._sessions.create_session(
+            session_id,
+            cutoff,
+            expected_regions=expected_regions,
+            policy=policy,
+            pin_scope=str(payload.get("pin_scope", "session")),
+            rule_version=payload.get("rule_version"),
+        )
+        return {
+            "session_id": view.session_id,
+            "cutoff_ts": view.cutoff_ts,
+            "expected_regions": list(view.expected_regions),
+            "policy": {
+                "expected_regions": list(view.policy.expected_regions),
+                "min_region_coverage": view.policy.min_region_coverage,
+                "ledger_before_coverage": view.policy.ledger_before_coverage,
+            },
+            "pin_scope": view.pin_scope,
+            "rule_version": view.rule.version_id,
+            "lock_rev": view.lock_rev,
+            "status": view.status,
+        }
+
+    def submit_session_batch_payload(self, payload: Mapping[str, Any]) -> Dict[str, Any]:
+        """Submit one arrival batch to a session with system adjudication."""
+        session_id = str(payload.get("session_id", ""))
+        batch_id = str(payload.get("batch_id", ""))
+        lots_raw = payload.get("lots", [])
+        if not isinstance(lots_raw, Iterable):
+            raise ValueError("lots must be an array")
+        lots = self._ingestor.parse_lot_dicts(lots_raw)
+        receipt = self._sessions.submit_batch(
+            session_id,
+            lots,
+            batch_id=batch_id,
+            idempotency_key=payload.get("idempotency_key"),
+            shard_tag=payload.get("shard_tag"),
+            rule_version=payload.get("rule_version"),
+        )
+        return receipt.to_dict()
+
+    def resume_session_payload(self, payload: Mapping[str, Any]) -> Dict[str, Any]:
+        """Recover a session after restart and return its durable state."""
+        report = self._sessions.resume_session(str(payload.get("session_id", "")))
+        return report.to_dict()
+
+    def finalize_session_payload(self, payload: Mapping[str, Any]) -> Dict[str, Any]:
+        """Run 齐批 authoritative finalization (idempotent replay after restart)."""
+        report = self._sessions.finalize_session(
+            str(payload.get("session_id", "")),
+            rule_version=payload.get("rule_version"),
+            force=bool(payload.get("force", False)),
+        )
+        return report.to_dict()
+
+    def split_bench_payload(self, payload: Mapping[str, Any]) -> Dict[str, Any]:
+        """Run the 10k-class split-vs-whole time/memory ratio probe."""
+        report = run_split_vs_whole_benchmark(
+            items=int(payload.get("items", 10_000)),
+            split_batches=int(payload.get("split_batches", 32)),
+            seed=int(payload.get("seed", 9619)),
+            time_bound=float(payload.get("time_bound", 2.0)),
+            memory_bound=float(payload.get("memory_bound", 2.0)),
+        )
+        return report.to_dict()

@@ -42,3 +42,17 @@
 - `POST /api/lots/evaluate`：提交多片区厢式货车拍品批次，返回分片聚合残值评分、排序权重与落账回执。
 - `POST /api/rules/rollback`：在指定 `expected_lock_rev` 下回滚折旧规则版本并清理过期累计状态。
 - `POST /api/parity/verify`：对指定拍品集合执行逐条/微批/合批/乱序一致性核验与明细输出。
+- `POST /api/sessions/create`：创建或幂等重开分批估价会话（片区覆盖清单、准入策略、`pin_scope`）。
+- `POST /api/sessions/submit`：提交一个乱序到达批次，返回逐拍 `ADMITTED/HELD/MASKED/QUARANTINED` 裁决、覆盖快照与批次钉扎规则版本。
+- `POST /api/sessions/resume`：中断重启后恢复会话的已提交批次、计数、覆盖与齐批终态回放。
+- `POST /api/sessions/finalize`：齐批权威归约；单事务完成全局权重对账、台账幂等更新与折旧步一次提交；重复调用回放。
+- `POST /api/split/bench`：万条级乱序分批归约 vs 整批的耗时/峰值内存比值与逐位一致性探针（阈值各 2×）。
+
+## 5. 分批会话与续跑不变量（`batch_session`）
+
+1. **批次幂等与续跑**：`(session_id, batch_id)` 唯一标识一次到达；相同 `batch_id` 重放返回原回执且不新增台账行；进程重启后以同一 SQLite 文件重建引擎即可恢复，已提交批次不重算、不重写。
+2. **拍品级 exactly-once**：`session_lots` 以 `(session_id, lot_id)` 为主键，`lot_ledger` 以稳定的会话批次键 + `lot_id` 去重；重试与多次齐批不得产生重复报价行，`session_progress.finalized=1` 后终态只回放。
+3. **单批单版本钉扎**：一个批次的全部特征、裁决与台账行必须携带同一个 `rule_version`（及钉扎 `lock_rev`）；并发规则发布/回滚不得使同批报价混用版本。
+4. **准入裁决**：掩码/未来窗口记录零贡献且永不入台账；覆盖未达标且策略要求时有效拍品为 `HELD`（不入台账）；缺片期间不得发布声称权威的全局排序权重，`weight_fp=0` 的稳定残值报价不构成排序发价；齐批后所有有效拍品获得与同版整批一致的权威排序。
+5. **齐批逐位一致**：同一规则版本下，任意乱序/任意切批的会话齐批结果与一次性整批的 `score_fp`、`weight_fp` 映射、排序顺序、`digest_sha256` 与折旧步参数严格一致（`Decimal 10^-9` 定点）。
+6. **性能边界**：`items=10000`、单核、32 个乱序分批时，分批归约路径的耗时与 `tracemalloc` 峰值内存均不超过同数据整批路径的 2 倍（实测约 1.1× 与 1.0×）。

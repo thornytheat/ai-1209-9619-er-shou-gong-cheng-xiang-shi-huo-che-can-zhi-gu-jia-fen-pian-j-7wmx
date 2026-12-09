@@ -223,6 +223,25 @@ class LotParityBenchRunner:
             digest_sha256=fold_res.digest_sha256,
         )
 
+    def run_split_batch_ratio_bench(
+        self,
+        num_items: int = 10_000,
+        split_batches: int = 32,
+        seed: int = 9619,
+    ):
+        """Split out-of-order batches vs whole-batch time/memory ratio and parity.
+
+        Delegates to the durable session package's ratio probe so the established
+        parity/bench runner exposes the 2x acceptance gate alongside its other probes.
+        """
+        from boxvan_salvage_eval.batch_session.scenario import (
+            run_split_vs_whole_benchmark,
+        )
+
+        return run_split_vs_whole_benchmark(
+            items=num_items, split_batches=split_batches, seed=seed
+        )
+
     def run_fault_replay(self) -> FaultReplayReport:
         """Replay concurrency, retraction, rollback, future-window, and skew faults."""
         scenarios: Dict[str, bool] = {}

@@ -10,6 +10,11 @@ from boxvan_salvage_eval.auction_wal_db.contracts import (
     OptimisticLockError,
     RuleNotFoundError,
 )
+from boxvan_salvage_eval.batch_session.contracts import (
+    SessionNotCompleteError,
+    SessionNotFoundError,
+    SessionStateError,
+)
 from boxvan_salvage_eval.coordinator import SalvageEvaluationCoordinator
 
 
@@ -20,7 +25,20 @@ ROUTE_CATALOG = (
     {"method": "POST", "path": "/api/lots/evaluate", "summary": "Evaluate regional box-van lot batch"},
     {"method": "POST", "path": "/api/rules/rollback", "summary": "Rollback active rule version with lock check"},
     {"method": "POST", "path": "/api/parity/verify", "summary": "Verify order/batch parity on input lots"},
+    {"method": "POST", "path": "/api/sessions/create", "summary": "Create/reopen a durable split-batch valuation session"},
+    {"method": "POST", "path": "/api/sessions/submit", "summary": "Submit one out-of-order arrival batch with admission ruling"},
+    {"method": "POST", "path": "/api/sessions/resume", "summary": "Recover session state after a restart"},
+    {"method": "POST", "path": "/api/sessions/finalize", "summary": "Finalize 齐批 global ranking and commit ledger/progress once"},
+    {"method": "POST", "path": "/api/split/bench", "summary": "Split-batch vs whole-batch time/memory ratio probe"},
 )
+
+SESSION_POST_PATHS = {
+    "/api/sessions/create": "create_session_payload",
+    "/api/sessions/submit": "submit_session_batch_payload",
+    "/api/sessions/resume": "resume_session_payload",
+    "/api/sessions/finalize": "finalize_session_payload",
+    "/api/split/bench": "split_bench_payload",
+}
 
 
 class SalvageHttpRouter:
@@ -43,7 +61,10 @@ class SalvageHttpRouter:
         if verb == "GET" and path == "/api/rules":
             return HTTPStatus.OK, self._coord.list_rules()
 
-        if verb == "POST" and path in {"/api/lots/evaluate", "/api/rules/rollback", "/api/parity/verify"}:
+        if verb == "POST" and (
+            path in {"/api/lots/evaluate", "/api/rules/rollback", "/api/parity/verify"}
+            or path in SESSION_POST_PATHS
+        ):
             try:
                 payload = json.loads(body_bytes.decode("utf-8")) if body_bytes else {}
                 if not isinstance(payload, dict):
@@ -60,9 +81,24 @@ class SalvageHttpRouter:
                         return HTTPStatus.BAD_REQUEST, {"error": "expected_lock_rev_required"}
                     expected_rev = int(payload["expected_lock_rev"])
                     return HTTPStatus.OK, self._coord.rollback_rule(target, expected_rev)
-                return HTTPStatus.OK, self._coord.verify_parity_payload(payload)
+                if path == "/api/parity/verify":
+                    return HTTPStatus.OK, self._coord.verify_parity_payload(payload)
+                handler_name = SESSION_POST_PATHS[path]
+                handler = getattr(self._coord, handler_name)
+                return HTTPStatus.OK, handler(payload)
             except OptimisticLockError as exc:
                 return HTTPStatus.CONFLICT, {"error": "optimistic_lock_conflict", "detail": str(exc)}
+            except SessionNotCompleteError as exc:
+                return HTTPStatus.CONFLICT, {
+                    "error": "session_coverage_incomplete",
+                    "session_id": exc.session_id,
+                    "missing_regions": list(exc.missing_regions),
+                    "detail": str(exc),
+                }
+            except SessionNotFoundError as exc:
+                return HTTPStatus.NOT_FOUND, {"error": "session_not_found", "detail": str(exc)}
+            except SessionStateError as exc:
+                return HTTPStatus.CONFLICT, {"error": "session_state_error", "detail": str(exc)}
             except RuleNotFoundError as exc:
                 return HTTPStatus.NOT_FOUND, {"error": "rule_not_found", "detail": str(exc)}
             except (KeyError, TypeError, ValueError) as exc:

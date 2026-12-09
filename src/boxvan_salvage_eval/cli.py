@@ -8,6 +8,11 @@ from dataclasses import asdict
 from typing import Any, Dict, List, Optional
 
 from boxvan_salvage_eval.auction_wal_db.contracts import DepreciationRule
+from boxvan_salvage_eval.batch_session import (
+    run_acceptance_scenario,
+    run_fuzz_trials,
+    run_split_vs_whole_benchmark,
+)
 from boxvan_salvage_eval.coordinator import SalvageEvaluationCoordinator
 from boxvan_salvage_eval.fleet_lot_ingest.contracts import AuctionLotRecord
 from boxvan_salvage_eval.http_api import create_http_server
@@ -63,6 +68,33 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("fault-replay", help="Replay lock conflict, retraction, rollback, and skew faults")
 
+    p_run = sub.add_parser(
+        "run",
+        help="Full split-batch acceptance replay: interruption/restart, exactly-once, "
+        "admission, concurrent version pinning, 齐批 parity, and 2x perf bounds",
+    )
+    p_run.add_argument("--db-path", default=None, help="SQLite WAL path (default: fresh temp file)")
+    p_run.add_argument("--items", type=int, default=240, help="Functional scenario lot count")
+    p_run.add_argument("--split-batches", type=int, default=8, help="Out-of-order arrival batch count")
+    p_run.add_argument("--bench-items", type=int, default=10_000, help="Perf probe lot count (0 skips)")
+    p_run.add_argument("--seed", type=int, default=2611, help="Deterministic scenario seed")
+
+    p_fuzz = sub.add_parser("fuzz", help="Randomized split/order/retry/version parity fuzz trials")
+    p_fuzz.add_argument("--trials", type=int, default=16)
+    p_fuzz.add_argument("--items", type=int, default=90)
+    p_fuzz.add_argument("--seed-base", type=int, default=2611)
+
+    p_split_bench = sub.add_parser(
+        "split-bench", help="Compare out-of-order split-session vs whole-batch time and peak memory"
+    )
+    p_split_bench.add_argument("--items", type=int, default=10_000)
+    p_split_bench.add_argument("--split-batches", type=int, default=32)
+    p_split_bench.add_argument("--seed", type=int, default=9619)
+
+    p_resume = sub.add_parser("resume-session", help="Recover a session from a file DB after restart")
+    p_resume.add_argument("--db-path", required=True, help="SQLite WAL database path")
+    p_resume.add_argument("--session-id", required=True, help="Session id to recover")
+
     p_serve = sub.add_parser("serve", help="Start stdlib ThreadingHTTPServer API")
     p_serve.add_argument("--host", default="0.0.0.0", help="Bind host")
     p_serve.add_argument("--port", type=int, default=8000, help="Bind port")
@@ -94,6 +126,45 @@ def main(argv: Optional[List[str]] = None) -> int:
         report = runner.run_fault_replay()
         print(json.dumps(asdict(report), ensure_ascii=False, indent=2))
         return 0 if report.all_passed else 1
+
+    if args.command == "run":
+        report = run_acceptance_scenario(
+            items=args.items,
+            split_batches=args.split_batches,
+            bench_items=args.bench_items,
+            seed=args.seed,
+            db_path=args.db_path,
+            run_perf=args.bench_items > 0,
+        )
+        print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+        return 0 if report.ok else 1
+
+    if args.command == "fuzz":
+        report = run_fuzz_trials(
+            trials=args.trials, items=args.items, seed_base=args.seed_base
+        )
+        print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+        return 0 if report.all_passed else 1
+
+    if args.command == "split-bench":
+        report = run_split_vs_whole_benchmark(
+            items=args.items, split_batches=args.split_batches, seed=args.seed
+        )
+        print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+        return 0 if report.passed else 1
+
+    if args.command == "resume-session":
+        from boxvan_salvage_eval.auction_wal_db.service import AuctionWalLedger
+        from boxvan_salvage_eval.batch_session.engine import BatchSessionEngine
+
+        ledger = AuctionWalLedger(db_path=args.db_path)
+        try:
+            engine = BatchSessionEngine(ledger)
+            report = engine.resume_session(args.session_id)
+            print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+            return 0
+        finally:
+            ledger.close()
 
     if args.command == "serve":
         server, coord, _ = create_http_server(host=args.host, port=args.port, db_path=args.db_path)

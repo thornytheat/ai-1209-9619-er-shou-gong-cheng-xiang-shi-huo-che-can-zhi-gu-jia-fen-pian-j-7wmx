@@ -207,11 +207,16 @@ class SalvageShardFolder:
             return weights, log_z
 
     @staticmethod
-    def _quantize_fp(value: float) -> int:
+    def quantize_fp(value: float) -> int:
+        """Quantize a CNY/weight float to the FP_SCALE fixed-point integer (half-even)."""
         with localcontext() as ctx:
             ctx.prec = 34
             dec = Decimal(str(value)) * Decimal(FP_SCALE)
             return int(dec.quantize(Decimal("1"), rounding=ROUND_HALF_EVEN))
+
+    @staticmethod
+    def _quantize_fp(value: float) -> int:
+        return SalvageShardFolder.quantize_fp(value)
 
     @staticmethod
     def _compute_digest(

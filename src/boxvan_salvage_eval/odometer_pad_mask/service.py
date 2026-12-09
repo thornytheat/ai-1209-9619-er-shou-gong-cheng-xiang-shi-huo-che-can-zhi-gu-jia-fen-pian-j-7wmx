@@ -150,6 +150,22 @@ class OdometerPadScaler:
         z_odo: float,
         rule: DepreciationRule,
     ) -> Tuple[float, float, float]:
+        dep_factor, volume_bonus, est_cny = self.estimate_residual(slot, rule)
+        logit = math.log(max(dep_factor, 1e-12)) + volume_bonus - 0.12 * z_odo
+        return dep_factor, logit, est_cny
+
+    def estimate_residual(
+        self,
+        slot: MaskedLotSlot,
+        rule: DepreciationRule,
+    ) -> Tuple[float, float, float]:
+        """Compute the cohort-independent residual price components.
+
+        The estimated salvage CNY depends only on the lot's own odometer/age/axle/
+        volume and the pinned rule — never on cohort mean/variance — so split-batch
+        stable quotes are identical to the 齐批 whole-batch ``score_fp``.  The cohort
+        z-score only enters the ranking logit.
+        """
         mileage_10k = slot.odometer_clean_km / 10000.0
         axle_factor = 1.0 + 0.05 * max(0, slot.axle_count - 2)
         decay_exp = (
@@ -159,6 +175,5 @@ class OdometerPadScaler:
         decay_exp = min(decay_exp, 40.0)
         dep_factor = rule.base_salvage_ratio * math.exp(-decay_exp)
         volume_bonus = 0.08 * math.log1p(slot.box_volume_m3)
-        logit = math.log(max(dep_factor, 1e-12)) + volume_bonus - 0.12 * z_odo
         est_cny = slot.reserve_price_cny * dep_factor * (1.0 + 0.02 * volume_bonus)
-        return dep_factor, logit, est_cny
+        return dep_factor, volume_bonus, est_cny

@@ -28,3 +28,23 @@ fleet_lot_ingest ──> odometer_pad_mask ──> salvage_shard_fold ──> de
 1. **规则发布与回滚**：当 `auction_wal_db` 执行规则回滚（例如从 `dep-v2` 回退至 `dep-v1`）时，事务在 `BEGIN IMMEDIATE` 内将 `active_version` 更新为 `dep-v1`，递增 `lock_rev`，并将所有非目标版本的 `accum_checkpoints` 置为 `STALE`。
 2. **下游状态隔离**：`odometer_pad_mask`、`salvage_shard_fold`、`depreciation_accum` 与 `mileage_skew_gate` 均强制携带 `rule_version` 与 `lock_rev` 令牌。回滚后任何残留在内存中的旧版本累计梯度或分片中间态都会被 `mileage_skew_gate` 与 `depreciation_accum` 拒绝合并，强制基于回滚后的规则重建。
 3. **迟到分片撤回重算**：当某片区发现延迟到达的瑕疵记录或重传分片时，`auction_wal_db.retract_shard` 将原分片记录标为 `RETRACTED` 并返回撤回摘要，使聚合层仅对现存 `APPLIED` 记录重算，确保总和与幂等重放精确无误。
+
+## 3. 分批会话状态机与续跑裁决（`batch_session`）
+
+`batch_session` 位于编排层，依赖既有 `fleet_lot_ingest / odometer_pad_mask / salvage_shard_fold / depreciation_accum / mileage_skew_gate / auction_wal_db`，不被任何下层模块反向依赖：
+
+```text
+create_session(OPEN, 钉扎规则快照/覆盖清单/AdmissionPolicy)
+   └─ submit_batch × N
+        ├─ 接入掩码/未来窗口隔离
+        ├─ 批次内钉住单一 (rule_version, lock_rev) 快照
+        ├─ 覆盖快照 + 逐拍裁决 ADMITTED / HELD / MASKED / QUARANTINED
+        └─ 单事务写 session_batches/session_lots + lot_ledger 稳定报价（批次键幂等）
+   └─ resume_session（新进程/新连接读回全部已提交状态，重复批次直接回放）
+   └─ finalize_session（齐批）
+        ├─ 从 session_lots 原始 JSON 还原全量拍品，运行与整批相同的全局管线
+        ├─ 单事务对账 session_lots 权威权重、lot_ledger 权重、session_progress、accum_checkpoints
+        └─ COMPLETE（finalized=1）；重复 finalize/重启仅回放，折旧步与台账不再生效
+```
+
+并发换版时，`pin_scope="session"` 使整场会话绑定建场规则；`pin_scope="batch"` 使每个在途批次绑定接入瞬间的生效版本，批次事务不校验“当前激活版本”，从而保证同批单版本且换版不打断在途入账。准入策略把“能否先报价”（与队列无关的定点残值）与“能否发布权威排序”（必须齐批全局 softmax）分离，由系统显式裁决并随回执返回。性能探针 `run_split_vs_whole_benchmark` 以万条乱序分批对拍整批，锁定耗时与峰值内存各 ≤ 2×。
